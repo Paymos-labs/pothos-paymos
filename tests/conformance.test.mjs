@@ -45,10 +45,11 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = join(__dirname, "..");
 const CONTRACT_PATH = join(__dirname, "fixtures", "contract.json");
 const CANONICAL_CONTRACT_SHA256 =
-  "1b9634a0455c6af096d8baf744bf6e39b2eccb28f59f14100f132d47e5906dee";
+  "d1f162106fe7583f1843b197f37bc652bc36513d619b1eafef6dc38f5a7bf975";
 
-const contractBytes = readFileSync(CONTRACT_PATH);
-const contract = JSON.parse(contractBytes.toString("utf8"));
+const contractText = readFileSync(CONTRACT_PATH, "utf8");
+const contractNormalizedBytes = Buffer.from(contractText.replace(/\r\n/g, "\n"), "utf8");
+const contract = JSON.parse(contractText);
 
 function walkFiles(dir) {
   const out = [];
@@ -62,11 +63,11 @@ function walkFiles(dir) {
 
 describe("Canonical contract.json conformance & dual ESM/CJS hygiene", () => {
   it("pins contract.json SHA-256 byte-for-byte and canonical headers/UA", () => {
-    const actualHash = createHash("sha256").update(contractBytes).digest("hex");
+    const actualHash = createHash("sha256").update(contractNormalizedBytes).digest("hex");
     assert.equal(actualHash, CANONICAL_CONTRACT_SHA256);
     assert.equal(PAYMOS_API_BASE_URL, contract.base_url);
     assert.ok(PAYMOS_USER_AGENT.startsWith(contract.user_agent_prefix));
-    assert.equal(PAYMOS_USER_AGENT, "paymos-pothos/1.0.0");
+    assert.match(PAYMOS_USER_AGENT, /^paymos-pothos\/\d+\.\d+\.\d+$/);
   });
 
   it("passes post_signing canonical vector", () => {

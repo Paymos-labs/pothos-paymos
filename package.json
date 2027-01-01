@@ -1,6 +1,6 @@
 {
   "name": "pothos-paymos",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Zero-runtime-dependency TypeScript Pothos GraphQL v4 plugin & Paymos payments schema toolkit: canonical GraphQL enums, types, queries, and mutations, RFC 9457 error formatter & GraphQL result scrubber, dual-secret webhook handler with monotonic 9-state reconciliation, DNS-pinned SSRF-hardened HMAC-SHA256 client, and O(N) secret redactor.",
   "type": "module",
   "license": "MIT",
