@@ -1,6 +1,6 @@
 # pothos-paymos
 
-Zero-runtime-dependency TypeScript [Pothos GraphQL](https://pothos-graphql.dev/) v4 plugin & schema toolkit for [Paymos](https://paymos.io) custodial crypto payment processing: canonical GraphQL enums, object types (with string-only monetary amounts and fail-closed `hostedCheckoutUrl` allowlist validation bound to `invoiceId`), input types, 11 queries and 7 mutations, RFC 9457 error formatting (`createPaymosErrorFormatter`), `O(V+E)` GraphQL result scrubbing (`scrubGraphQLResult`), dual-secret constant-time webhook middleware with monotonic 9-state invoice reconciliation, DNS-pinned SSRF-hardened HMAC-SHA256 client, and strictly `O(N)` secret redaction.
+Zero-runtime-dependency TypeScript [Pothos GraphQL](https://pothos-graphql.dev/) v4 plugin & schema toolkit for [Paymos](https://paymos.io) custodial crypto payment processing: canonical GraphQL enums, object types (with string-only monetary amounts and fail-closed `hostedCheckoutUrl` allowlist validation bound to `invoiceId`), input types, fail-closed `authorize`-guarded queries and mutations (with opt-in `enableRefunds` and `enablePayouts` gates), RFC 9457 error formatting (`createPaymosErrorFormatter`), `O(V+E)` GraphQL result scrubbing (`scrubGraphQLResult`), dual-secret constant-time webhook middleware with monotonic 9-state invoice reconciliation, DNS-pinned SSRF-hardened HMAC-SHA256 client, and strictly `O(N)` secret redaction.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Zero Runtime Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](./package.json)
@@ -13,9 +13,11 @@ Zero-runtime-dependency TypeScript [Pothos GraphQL](https://pothos-graphql.dev/)
 
 - **Zero runtime dependencies (`dependencies: {}`)**: Uses only Node.js built-ins (`node:crypto`, `node:dns/promises`, `node:http`, `node:https`, `node:net`). `@pothos/core` (`^4.0.0`) and `graphql` (`^16.0.0`) are optional peer dependencies with pure structural TypeScript compatibility under `--strict --exactOptionalPropertyTypes --skipLibCheck false` and zero emitted imports of `@pothos/core` or `graphql` in `dist/`.
 - **Dual ESM & CJS build**: Ships both ESM (`import`) and CommonJS (`require`) entry points with full `.d.ts` and `.d.cts` declarations for Node.js `>= 20`.
-- **Canonical Pothos v4 Schema Registration (`registerPaymosSchema`)**: Registers strongly-typed Paymos GraphQL enums, object types, input types, 11 queries, and 7 mutations onto any `new SchemaBuilder(...)` instance, bound via `ctx.paymos` or an injected `PaymosServerClient`.
-- **Optional Pothos v4 Plugin (`PaymosPothosPlugin` / `registerPaymosPlugin`)**: Zero-dep structural `BasePlugin`-compatible plugin that scrubs resolver errors into RFC 9457 `PaymosGraphQLError` and optionally auto-registers the Paymos schema during `beforeBuild()`.
+- **Canonical Pothos v4 Schema Registration (`registerPaymosSchema`)**: Registers strongly-typed Paymos GraphQL enums, object types, input types, 6 base payment queries and 4 base payment mutations (plus opt-in refund and payout/balance operations via `enableRefunds: true` and `enablePayouts: true`) onto any `new SchemaBuilder(...)` instance, bound via `ctx.paymos` or an injected `PaymosServerClient`.
+- **Optional Pothos v4 Plugin (`PaymosPothosPlugin` / `registerPaymosPlugin`)**: Zero-dep structural `BasePlugin`-compatible plugin that scrubs resolver errors into RFC 9457 `PaymosGraphQLError` (works in `scrubErrors`-only mode without `authorize`) and optionally auto-registers the Paymos schema during `beforeBuild()` when `autoRegisterSchema: true` and `authorize` are provided.
 - **Fail-Closed GraphQL Security**:
+  - **Mandatory `authorize(action, context)` callback:** `registerPaymosSchema` throws `TypeError` when `authorize` is omitted. `authorize` runs **before** argument validation, client resolution, and any upstream Paymos API call; returning `false` or throwing an arbitrary `Error` fails closed with HTTP `403` `forbidden` `PaymosGraphQLError` without leaking internal details.
+  - **Opt-in money operations:** Refund fields (`paymosRefund`, `paymosRefunds`, `createPaymosRefund`) require `enableRefunds: true`, and balance/withdrawal fields (`paymosBalances`, `paymosWithdrawal`, `paymosWithdrawals`, `createPaymosWithdrawal`, `cancelPaymosWithdrawal`) require `enablePayouts: true`. Both default to `false`.
   - `PaymosInvoice.hostedCheckoutUrl` and `PaymosInvoice.paymentUrl` are strictly validated against the Paymos Hosted Checkout allowlist (`https://checkout.paymos.io/invoice/{invoice_id}` and `https://pay.paymos.io/i/{invoice_id}`) bound to `invoice_id`.
   - All monetary fields across the entire GraphQL schema are canonical decimal strings — never floating-point `Float` or `Int`.
   - `createPaymosErrorFormatter()` produces RFC 9457 `extensions.paymosProblem` objects with static safe `detail` strings for unexpected errors (never leaking secrets, raw stack traces, or internal exception details).
@@ -72,10 +74,24 @@ const paymos = createPaymosClient({
   environment: "live", // or "sandbox"
 });
 
-const builder = new SchemaBuilder<{ Context: PaymosGraphQLContext }>({});
+const builder = new SchemaBuilder<{
+  Context: PaymosGraphQLContext & { userId?: string; role?: "merchant" | "finance" };
+}>({});
 
-// Registers all Paymos enums, object types, input types, 11 queries, and 7 mutations
-registerPaymosSchema(builder);
+// Registers base Paymos queries & mutations; `authorize` is required (fails closed if omitted).
+// Refunds and payouts/balances are strictly opt-in (`enableRefunds` / `enablePayouts` default to `false`).
+registerPaymosSchema(builder, {
+  authorize: (action, ctx) => {
+    const appCtx = ctx as PaymosGraphQLContext & { userId?: string; role?: string };
+    if (!appCtx?.userId) return false;
+    if (action.scope === "refund" || action.scope === "payout") {
+      return appCtx.role === "finance";
+    }
+    return appCtx.role === "merchant" || appCtx.role === "finance";
+  },
+  enableRefunds: false,
+  enablePayouts: false,
+});
 
 const schema = builder.toSchema();
 const formatError = createPaymosErrorFormatter();
@@ -93,7 +109,7 @@ const rawResult = await graphql({
       }
     }
   `,
-  contextValue: { paymos },
+  contextValue: { paymos, userId: "usr_1", role: "merchant" },
   variableValues: {
     input: {
       amount: "29.00",
@@ -110,8 +126,12 @@ const safeResult = scrubGraphQLResult(rawResult);
 
 - **Enums**: `PaymosInvoiceStatus`, `PaymosAssetCode`, `PaymosDepositNetwork`, `PaymosWithdrawalNetwork`, `PaymosPaymentChannelStatus`, `PaymosRefundMode`, `PaymosWithdrawalStatus`, `PaymosChannelDepositStatus`
 - **Object Types**: `PaymosInvoice`, `PaymosInvoiceOrder`, `PaymosInvoicePayment`, `PaymosInvoiceTransfer`, `PaymosInvoiceProduct`, `PaymosInvoiceList`, `PaymosPaymentChannel`, `PaymosPaymentChannelNetwork`, `PaymosPaymentChannelToken`, `PaymosPaymentChannelList`, `PaymosChannelDeposit`, `PaymosChannelDepositBlockage`, `PaymosChannelDepositList`, `PaymosBalance`, `PaymosWithdrawal`, `PaymosWithdrawalList`, `PaymosRefund`, `PaymosRefundList`, `PaymosServerTime`, `PaymosProblem`, `PaymosProblemErrorItem`
-- **Queries (11)**: `paymosServerTime`, `paymosBalances`, `paymosInvoice`, `paymosInvoices`, `paymosPaymentChannel`, `paymosPaymentChannels`, `paymosPaymentChannelDeposits`, `paymosWithdrawal`, `paymosWithdrawals`, `paymosRefund`, `paymosRefunds`
-- **Mutations (7)**: `createPaymosInvoice`, `confirmPaymosInvoicePayment`, `cancelPaymosInvoice`, `createPaymosPaymentChannel`, `createPaymosWithdrawal`, `cancelPaymosWithdrawal`, `createPaymosRefund`
+- **Base Queries (6)**: `paymosServerTime`, `paymosInvoice`, `paymosInvoices`, `paymosPaymentChannel`, `paymosPaymentChannels`, `paymosPaymentChannelDeposits`
+- **Opt-In Payout Queries (`enablePayouts: true`, 3)**: `paymosBalances`, `paymosWithdrawal`, `paymosWithdrawals`
+- **Opt-In Refund Queries (`enableRefunds: true`, 2)**: `paymosRefund`, `paymosRefunds`
+- **Base Mutations (4)**: `createPaymosInvoice`, `confirmPaymosInvoicePayment`, `cancelPaymosInvoice`, `createPaymosPaymentChannel`
+- **Opt-In Payout Mutations (`enablePayouts: true`, 2)**: `createPaymosWithdrawal`, `cancelPaymosWithdrawal`
+- **Opt-In Refund Mutation (`enableRefunds: true`, 1)**: `createPaymosRefund`
 
 ### Optional Pothos v4 Plugin Mode
 

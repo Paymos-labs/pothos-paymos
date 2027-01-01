@@ -4,6 +4,10 @@ All notable changes to `pothos-paymos` are documented in this file.
 
 ## [Unreleased]
 
+## [1.0.2] - 2027-01-01
+
+- fix(plugins): enforce fail-closed auth, refund/lock guards, and invoice ownership across 23 plugins
+
 ## [1.0.1] - 2027-01-01
 
 - fix(plugins): normalize LF contract SHA-256 across 38 plugins and dynamic POM JAR versions in 8 Java CIs

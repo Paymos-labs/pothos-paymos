@@ -20,6 +20,7 @@ const RK_TEST = ["rk", "test", "pothos_payout_key_01"].join("_");
 const SK_TEST = ["sk", "test", "pothos_test_secret_01"].join("_");
 const SYN_SK = ["sk", "live", "GraphQLSecretLeakProbe9988"].join("_");
 const SYN_WHSEC = ["whsec", "graphql_probe_secret_9988"].join("_");
+const allowAll = () => true;
 
 /** Minimal zero-dependency structural Pothos v4 SchemaBuilder harness for unit/E2E verification. */
 function createMockPothosBuilder(options = {}) {
@@ -117,12 +118,19 @@ function createMockPothosBuilder(options = {}) {
 }
 
 describe("Pothos GraphQL v4 Schema Registration, Resolvers, Plugin & Error/Result Scrubbing", () => {
-  it("registers all canonical enums, objects, inputs, 11 queries, and 7 mutations with XAUT gold-backed separation & fail-closed hostedCheckoutUrl", () => {
+  it("registers all canonical enums, objects, inputs, opt-in 11 queries, and 7 mutations with XAUT gold-backed separation & fail-closed hostedCheckoutUrl", () => {
     const builder = createMockPothosBuilder();
-    const reg = registerPaymosSchema(builder);
+    const reg = registerPaymosSchema(builder, {
+      authorize: allowAll,
+      enableRefunds: true,
+      enablePayouts: true,
+    });
 
     // Duplicate registration fails closed
-    assert.throws(() => registerPaymosSchema(builder), /already been registered/i);
+    assert.throws(
+      () => registerPaymosSchema(builder, { authorize: allowAll }),
+      /already been registered/i,
+    );
 
     // Enums
     assert.deepEqual(
@@ -328,7 +336,11 @@ describe("Pothos GraphQL v4 Schema Registration, Resolvers, Plugin & Error/Resul
       });
 
       const builder = createMockPothosBuilder();
-      registerPaymosSchema(builder);
+      registerPaymosSchema(builder, {
+        authorize: allowAll,
+        enableRefunds: true,
+        enablePayouts: true,
+      });
 
       const timeRes = await builder.queries.get("paymosServerTime").resolve({}, {}, { paymos: fullClient });
       assert.equal(timeRes.server_time, 1700001234);
@@ -471,11 +483,42 @@ describe("Pothos GraphQL v4 Schema Registration, Resolvers, Plugin & Error/Resul
     assert.equal(registeredPlugins.get(PAYMOS_POTHOS_PLUGIN_NAME), PaymosPothosPlugin);
 
     const pluginBuilder = createMockPothosBuilder({
-      paymos: { autoRegisterSchema: true, scrubErrors: true, scrubStringOutputs: true },
+      paymos: {
+        authorize: allowAll,
+        autoRegisterSchema: true,
+        scrubErrors: true,
+        scrubStringOutputs: true,
+      },
     });
     const plugin = new PaymosPothosPlugin({ builder: pluginBuilder });
     plugin.beforeBuild();
     assert.ok(pluginBuilder.queries.has("paymosServerTime"));
+    assert.equal(pluginBuilder.queries.has("paymosBalances"), false);
+    assert.equal(pluginBuilder.queries.has("paymosRefund"), false);
+    assert.equal(pluginBuilder.mutations.has("createPaymosRefund"), false);
+    assert.equal(pluginBuilder.mutations.has("createPaymosWithdrawal"), false);
+
+    // scrubErrors-only mode works WITHOUT authorize when autoRegisterSchema is omitted/false
+    const scrubOnlyBuilder = createMockPothosBuilder({
+      paymos: { scrubErrors: true },
+    });
+    const scrubOnlyPlugin = new PaymosPothosPlugin({ builder: scrubOnlyBuilder });
+    scrubOnlyPlugin.beforeBuild();
+    assert.equal(scrubOnlyBuilder.queries.size, 0);
+    const wrappedScrubOnly = scrubOnlyPlugin.wrapResolve(() => {
+      throw new Error(`Leaked ${SYN_SK}`);
+    }, {});
+    assert.throws(
+      () => wrappedScrubOnly({}, {}, {}, {}),
+      (err) => err instanceof PaymosGraphQLError && !err.message.includes(SYN_SK),
+    );
+
+    // autoRegisterSchema: true WITHOUT authorize fails closed with TypeError
+    const noAuthPluginBuilder = createMockPothosBuilder({
+      paymos: { autoRegisterSchema: true },
+    });
+    const noAuthPlugin = new PaymosPothosPlugin({ builder: noAuthPluginBuilder });
+    assert.throws(() => noAuthPlugin.beforeBuild(), TypeError);
 
     const wrappedErr = plugin.wrapResolve(() => {
       throw new Error(`Leaked ${SYN_SK}`);
@@ -492,5 +535,165 @@ describe("Pothos GraphQL v4 Schema Registration, Resolvers, Plugin & Error/Resul
 
     const prob = formatPaymosProblem(new Error(`hidden ${SYN_SK}`));
     assert.equal(prob.detail, "Paymos operation failed.");
+  });
+
+  it("fails closed when authorize is omitted, gates refunds & payouts behind opt-in flags, and invokes authorize BEFORE client resolution or HTTP calls", async () => {
+    // 1. Omitted / invalid authorize MUST throw TypeError
+    assert.throws(() => registerPaymosSchema(createMockPothosBuilder()), TypeError);
+    assert.throws(() => registerPaymosSchema(createMockPothosBuilder(), {}), TypeError);
+    assert.throws(
+      () => registerPaymosSchema(createMockPothosBuilder(), { authorize: "not-a-fn" }),
+      TypeError,
+    );
+
+    // 2. Default registration omits refund & payout/balance fields
+    const defaultBuilder = createMockPothosBuilder();
+    const defaultReg = registerPaymosSchema(defaultBuilder, { authorize: allowAll });
+    assert.deepEqual([...defaultReg.queries], [
+      "paymosServerTime",
+      "paymosInvoice",
+      "paymosInvoices",
+      "paymosPaymentChannel",
+      "paymosPaymentChannels",
+      "paymosPaymentChannelDeposits",
+    ]);
+    assert.deepEqual([...defaultReg.mutations], [
+      "createPaymosInvoice",
+      "confirmPaymosInvoicePayment",
+      "cancelPaymosInvoice",
+      "createPaymosPaymentChannel",
+    ]);
+    for (const q of [
+      "paymosBalances",
+      "paymosWithdrawal",
+      "paymosWithdrawals",
+      "paymosRefund",
+      "paymosRefunds",
+    ]) {
+      assert.equal(defaultBuilder.queries.has(q), false, `Query ${q} must not mount by default`);
+    }
+    for (const m of ["createPaymosWithdrawal", "cancelPaymosWithdrawal", "createPaymosRefund"]) {
+      assert.equal(defaultBuilder.mutations.has(m), false, `Mutation ${m} must not mount by default`);
+    }
+
+    // 3. enableRefunds: true mounts ONLY refund fields (no payout/balance fields)
+    const refundOnlyBuilder = createMockPothosBuilder();
+    registerPaymosSchema(refundOnlyBuilder, { authorize: allowAll, enableRefunds: true });
+    assert.equal(refundOnlyBuilder.queries.has("paymosRefund"), true);
+    assert.equal(refundOnlyBuilder.queries.has("paymosRefunds"), true);
+    assert.equal(refundOnlyBuilder.mutations.has("createPaymosRefund"), true);
+    assert.equal(refundOnlyBuilder.queries.has("paymosBalances"), false);
+    assert.equal(refundOnlyBuilder.mutations.has("createPaymosWithdrawal"), false);
+
+    // 4. enablePayouts: true mounts ONLY payout/balance fields (no refund fields)
+    const payoutOnlyBuilder = createMockPothosBuilder();
+    registerPaymosSchema(payoutOnlyBuilder, { authorize: allowAll, enablePayouts: true });
+    assert.equal(payoutOnlyBuilder.queries.has("paymosBalances"), true);
+    assert.equal(payoutOnlyBuilder.queries.has("paymosWithdrawal"), true);
+    assert.equal(payoutOnlyBuilder.queries.has("paymosWithdrawals"), true);
+    assert.equal(payoutOnlyBuilder.mutations.has("createPaymosWithdrawal"), true);
+    assert.equal(payoutOnlyBuilder.mutations.has("cancelPaymosWithdrawal"), true);
+    assert.equal(payoutOnlyBuilder.queries.has("paymosRefund"), false);
+    assert.equal(payoutOnlyBuilder.mutations.has("createPaymosRefund"), false);
+
+    // 5. authorize runs BEFORE getClient/resolvePaymosClient and upstream HTTP calls
+    let httpCalls = 0;
+    let getClientCalls = 0;
+    const server = createServer((_req, res) => {
+      httpCalls += 1;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ server_time: 1700001234 }));
+    });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const { port } = server.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      const client = createPaymosServerClient({
+        apiKey: PK_TEST,
+        apiSecret: SK_TEST,
+        payoutApiKey: RK_TEST,
+        payoutApiSecret: SK_TEST,
+        baseUrl,
+        allowLoopbackHttp: true,
+      });
+      const seenActions = [];
+      const authBuilder = createMockPothosBuilder();
+      registerPaymosSchema(authBuilder, {
+        enableRefunds: true,
+        enablePayouts: true,
+        getClient: () => {
+          getClientCalls += 1;
+          return client;
+        },
+        authorize: async (action, ctx) => {
+          seenActions.push(action);
+          if (ctx.mode === "false") return false;
+          if (ctx.mode === "throw_raw") {
+            throw new Error(`INTERNAL_DB_SECRET_${SYN_SK}`);
+          }
+          if (ctx.mode === "throw_401") {
+            throw new PaymosGraphQLError({
+              type: "about:blank",
+              title: "Unauthorized",
+              status: 401,
+              detail: "Sign in required.",
+              code: "unauthenticated",
+            });
+          }
+          return true;
+        },
+      });
+
+      // Returning false -> 403 forbidden, ZERO getClient/HTTP calls (even with invalid empty id!)
+      await assert.rejects(
+        () => authBuilder.queries.get("paymosInvoice").resolve({}, { invoiceId: "" }, { mode: "false" }),
+        (err) =>
+          err instanceof PaymosGraphQLError &&
+          err.extensions.status === 403 &&
+          err.extensions.code === "forbidden",
+      );
+      assert.equal(getClientCalls, 0);
+      assert.equal(httpCalls, 0);
+
+      // Throwing arbitrary Error -> 403 forbidden with ZERO internal message/secret leak
+      await assert.rejects(
+        () => authBuilder.mutations.get("createPaymosRefund").resolve({}, { input: {} }, { mode: "throw_raw" }),
+        (err) =>
+          err instanceof PaymosGraphQLError &&
+          err.extensions.status === 403 &&
+          err.extensions.code === "forbidden" &&
+          !err.message.includes("INTERNAL_DB_SECRET") &&
+          !err.message.includes(SYN_SK),
+      );
+      assert.equal(getClientCalls, 0);
+      assert.equal(httpCalls, 0);
+
+      // Throwing explicit 401 PaymosGraphQLError -> preserves 401 unauthenticated
+      await assert.rejects(
+        () => authBuilder.queries.get("paymosBalances").resolve({}, {}, { mode: "throw_401" }),
+        (err) =>
+          err instanceof PaymosGraphQLError &&
+          err.extensions.status === 401 &&
+          err.extensions.code === "unauthenticated",
+      );
+      assert.equal(getClientCalls, 0);
+      assert.equal(httpCalls, 0);
+
+      // Authorized call proceeds to client and HTTP
+      const okTime = await authBuilder.queries.get("paymosServerTime").resolve({}, {}, { mode: "ok" });
+      assert.equal(okTime.server_time, 1700001234);
+      assert.equal(getClientCalls, 1);
+      assert.equal(httpCalls, 1);
+      assert.deepEqual(seenActions, [
+        { fieldName: "paymosInvoice", operation: "query", scope: "payment" },
+        { fieldName: "createPaymosRefund", operation: "mutation", scope: "refund" },
+        { fieldName: "paymosBalances", operation: "query", scope: "payout" },
+        { fieldName: "paymosServerTime", operation: "query", scope: "payment" },
+      ]);
+    } finally {
+      server.closeAllConnections();
+      await new Promise((r) => server.close(r));
+    }
   });
 });

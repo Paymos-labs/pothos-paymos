@@ -4,7 +4,8 @@
  *
  * Exports:
  * - Pothos GraphQL v4 schema registration (`registerPaymosSchema`, `PaymosPothosPlugin`,
- *   `registerPaymosPlugin`, `PAYMOS_POTHOS_PLUGIN_NAME`)
+ *   `registerPaymosPlugin`, `PAYMOS_POTHOS_PLUGIN_NAME`, `PaymosPothosAuthorizeFn`,
+ *   `PaymosPothosAction`)
  * - GraphQL error formatting & credential scrubbing (`createPaymosErrorFormatter`,
  *   `scrubGraphQLResult`, `formatPaymosProblem`, `PaymosGraphQLError`)
  * - DNS-pinned SSRF-hardened Paymos Merchant API v1 client (`PaymosClient`,
@@ -23,6 +24,12 @@ export * from "./catalog.js";
 export * from "./checkoutUrl.js";
 export * from "./client.js";
 export * from "./pothos.js";
+export type {
+  PaymosPothosAction,
+  PaymosPothosAuthorizeFn,
+  PaymosPothosOperation,
+  PaymosPothosScope,
+} from "./pothos.js";
 export * from "./problemDetails.js";
 export * from "./reconcile.js";
 export * from "./redactor.js";

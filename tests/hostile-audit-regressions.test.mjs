@@ -821,7 +821,7 @@ describe("Round-1 Hostile Audit Regressions (H1..H10, M1..M4, L1)", () => {
 
   it("[M2] PaymosProblem.type resolver & createPaymosErrorFormatter reject forged problem type URIs to about:blank", () => {
     const builder = createCapturingBuilder();
-    registerPaymosSchema(builder);
+    registerPaymosSchema(builder, { authorize: () => true });
     const problemFields = builder.objectTypes.get("PaymosProblem");
     assert.ok(problemFields?.type?.resolve);
 
@@ -1040,5 +1040,71 @@ describe("Round-1 Hostile Audit Regressions (H1..H10, M1..M4, L1)", () => {
       const content = readFileSync(join(srcDir, file), "utf8");
       assert.equal(/grammy|bot\.api/i.test(content), false, `Leftover reference in src/${file}`);
     }
+  });
+
+  it("[C1] registerPaymosSchema fails closed without authorize, hides refunds/payouts by default, and rejects unauthorized resolvers before upstream calls", async () => {
+    assert.throws(() => registerPaymosSchema(createCapturingBuilder()), TypeError);
+    assert.throws(() => registerPaymosSchema(createCapturingBuilder(), {}), TypeError);
+
+    const capturedQueries = new Map();
+    const capturedMutations = new Map();
+    const baseBuilder = createCapturingBuilder();
+    const builder = {
+      ...baseBuilder,
+      queryFields: (cb) => {
+        const makeArg = Object.assign((cfg) => cfg, {
+          string: (cfg) => cfg,
+          int: (cfg) => cfg,
+          float: (cfg) => cfg,
+          boolean: (cfg) => cfg,
+        });
+        const fields = cb({
+          arg: makeArg,
+          string: (cfg) => cfg,
+          int: (cfg) => cfg,
+          float: (cfg) => cfg,
+          boolean: (cfg) => cfg,
+          field: (cfg) => cfg,
+        });
+        for (const [k, v] of Object.entries(fields)) capturedQueries.set(k, v);
+      },
+      mutationFields: (cb) => {
+        const makeArg = Object.assign((cfg) => cfg, {
+          string: (cfg) => cfg,
+          int: (cfg) => cfg,
+          float: (cfg) => cfg,
+          boolean: (cfg) => cfg,
+        });
+        const fields = cb({
+          arg: makeArg,
+          string: (cfg) => cfg,
+          int: (cfg) => cfg,
+          float: (cfg) => cfg,
+          boolean: (cfg) => cfg,
+          field: (cfg) => cfg,
+        });
+        for (const [k, v] of Object.entries(fields)) capturedMutations.set(k, v);
+      },
+    };
+
+    // Mutating options.authorize post-registration MUST NOT bypass the captured authorize hook
+    const opts = {
+      authorize: () => false,
+    };
+    registerPaymosSchema(builder, opts);
+    opts.authorize = undefined;
+
+    assert.equal(capturedQueries.has("paymosRefund"), false);
+    assert.equal(capturedQueries.has("paymosBalances"), false);
+    assert.equal(capturedMutations.has("createPaymosRefund"), false);
+    assert.equal(capturedMutations.has("createPaymosWithdrawal"), false);
+
+    await assert.rejects(
+      () => capturedQueries.get("paymosServerTime").resolve({}, {}, {}),
+      (err) =>
+        err instanceof PaymosGraphQLError &&
+        err.extensions.status === 403 &&
+        err.extensions.code === "forbidden",
+    );
   });
 });

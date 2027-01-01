@@ -189,8 +189,38 @@ export interface PaymosGraphQLErrorExtensions {
   readonly paymosProblem: PaymosProblemGraphQLObject;
 }
 
+/** GraphQL operation kind passed to {@link PaymosPothosAuthorizeFn}. */
+export type PaymosPothosOperation = "query" | "mutation";
+
+/** Privilege scope passed to {@link PaymosPothosAuthorizeFn}. */
+export type PaymosPothosScope = "payment" | "refund" | "payout";
+
+/** Action metadata passed to {@link PaymosPothosAuthorizeFn} before any Paymos resolver runs. */
+export interface PaymosPothosAction {
+  readonly fieldName: string;
+  readonly operation: PaymosPothosOperation;
+  readonly scope: PaymosPothosScope;
+}
+
+/**
+ * Authorization callback required by {@link registerPaymosSchema}.
+ *
+ * Invoked BEFORE argument validation, client resolution, and any Paymos Merchant API call.
+ * Return `false` or throw to fail closed with a safe `PaymosGraphQLError` (HTTP 403 `forbidden`,
+ * or preserve 401/403 if throwing an explicit `PaymosGraphQLError`).
+ */
+export type PaymosPothosAuthorizeFn<TContext = unknown> = (
+  action: PaymosPothosAction,
+  context: TContext,
+) => boolean | void | Promise<boolean | void>;
+
 /** Options for {@link registerPaymosSchema}. */
 export interface RegisterPaymosSchemaOptions {
+  /**
+   * Required authorization hook invoked BEFORE resolving the Paymos client or calling any
+   * Paymos Merchant API endpoint. Omitting `authorize` fails closed with `TypeError`.
+   */
+  readonly authorize: PaymosPothosAuthorizeFn;
   /**
    * Optional injected {@link PaymosClient} (also aliased as `PaymosServerClient`).
    * When omitted, resolvers read `ctx.paymos` (or call `getClient(ctx)` if provided).
@@ -200,10 +230,21 @@ export interface RegisterPaymosSchemaOptions {
   readonly getClient?: ((context: unknown) => PaymosClient | null | undefined) | undefined;
   /** Additional secrets to scrub from GraphQL error messages and problem extensions. */
   readonly secrets?: readonly (string | null | undefined)[] | undefined;
-  /** Register the 11 canonical Paymos root queries (default: `true`). */
+  /** Register Paymos root queries (default: `true`). */
   readonly includeQueries?: boolean | undefined;
-  /** Register the 7 canonical Paymos root mutations (default: `true`). */
+  /** Register Paymos root mutations (default: `true`). */
   readonly includeMutations?: boolean | undefined;
+  /**
+   * Opt-in flag to mount refund GraphQL fields (`paymosRefund`, `paymosRefunds`,
+   * `createPaymosRefund`). Defaults to `false`.
+   */
+  readonly enableRefunds?: boolean | undefined;
+  /**
+   * Opt-in flag to mount payout & balance GraphQL fields (`paymosBalances`,
+   * `paymosWithdrawal`, `paymosWithdrawals`, `createPaymosWithdrawal`,
+   * `cancelPaymosWithdrawal`). Defaults to `false`.
+   */
+  readonly enablePayouts?: boolean | undefined;
   /**
    * Automatically initialize root `Query` / `Mutation` types on the builder when not yet
    * registered (`configStore.hasConfig("Query" | "Mutation") === false`). Default: `true`.
@@ -225,11 +266,18 @@ export interface PaymosErrorFormatterOptions {
 }
 
 /** Options accepted by {@link PaymosPothosPlugin} via `builder.options.paymos`. */
-export interface PaymosPothosPluginOptions extends RegisterPaymosSchemaOptions {
+export interface PaymosPothosPluginOptions
+  extends Omit<RegisterPaymosSchemaOptions, "authorize"> {
+  /**
+   * Authorization hook required whenever `autoRegisterSchema: true`.
+   * May be omitted when using `PaymosPothosPlugin` strictly in `scrubErrors`-only mode
+   * (`autoRegisterSchema` omitted or `false`).
+   */
+  readonly authorize?: PaymosPothosAuthorizeFn | undefined;
   /**
    * Automatically invoke {@link registerPaymosSchema} during Pothos `beforeBuild()`
    * when the plugin is enabled on `new SchemaBuilder({ plugins: ["paymos"], paymos: ... })`.
-   * Default: `false` (explicit `registerPaymosSchema(builder)` remains preferred).
+   * Requires `authorize` when `true`. Default: `false` (explicit `registerPaymosSchema(builder, { authorize })` remains preferred).
    */
   readonly autoRegisterSchema?: boolean | undefined;
   /**
@@ -1183,12 +1231,44 @@ function resolvePaymosClient(
   return client;
 }
 
+function buildForbiddenGraphQLError(
+  secrets: readonly (string | null | undefined)[] | undefined,
+): PaymosGraphQLError {
+  return new PaymosGraphQLError(
+    buildStaticProblemObject({
+      status: 403,
+      code: "forbidden",
+      title: "Forbidden",
+      detail: "Not authorized to perform this Paymos operation.",
+      secrets,
+    }),
+    secrets,
+  );
+}
+
 async function runPaymosResolver<T>(
+  action: PaymosPothosAction,
   context: unknown,
-  options: RegisterPaymosSchemaOptions | undefined,
+  authorize: PaymosPothosAuthorizeFn,
+  options: RegisterPaymosSchemaOptions,
   secrets: readonly (string | null | undefined)[] | undefined,
   fn: (client: PaymosClient) => Promise<T>,
 ): Promise<T> {
+  try {
+    const verdict = await authorize(action, context);
+    if (verdict !== true && verdict !== undefined) {
+      throw buildForbiddenGraphQLError(secrets);
+    }
+  } catch (authErr) {
+    if (
+      authErr instanceof PaymosGraphQLError &&
+      (authErr.extensions.status === 401 || authErr.extensions.status === 403)
+    ) {
+      throw toPaymosGraphQLError(authErr, secrets);
+    }
+    throw buildForbiddenGraphQLError(secrets);
+  }
+
   const client = resolvePaymosClient(context, options, secrets);
   try {
     return await fn(client);
@@ -1217,7 +1297,7 @@ function assertNonEmptyIdArg(
 }
 
 /**
- * Registers the complete canonical Paymos GraphQL schema onto any Pothos v4 `SchemaBuilder`:
+ * Registers the canonical Paymos GraphQL schema onto any Pothos v4 `SchemaBuilder`:
  * - Enums: `PaymosInvoiceStatus`, `PaymosAssetCode`, `PaymosDepositNetwork`,
  *   `PaymosWithdrawalNetwork`, `PaymosPaymentChannelStatus`, `PaymosRefundMode`,
  *   `PaymosWithdrawalStatus`, `PaymosChannelDepositStatus`
@@ -1225,18 +1305,34 @@ function assertNonEmptyIdArg(
  *   `PaymosPaymentChannel`, `PaymosChannelDeposit`, `PaymosBalance`, `PaymosWithdrawal`,
  *   `PaymosRefund`, `PaymosServerTime`, `PaymosProblem`, plus list & nested supporting types
  * - Inputs: canonical Create / Confirm / Cancel / Filter input object types
- * - Queries (11): `paymosServerTime`, `paymosBalances`, `paymosInvoice`, `paymosInvoices`,
- *   `paymosPaymentChannel`, `paymosPaymentChannels`, `paymosPaymentChannelDeposits`,
- *   `paymosWithdrawal`, `paymosWithdrawals`, `paymosRefund`, `paymosRefunds`
- * - Mutations (7): `createPaymosInvoice`, `confirmPaymosInvoicePayment`, `cancelPaymosInvoice`,
- *   `createPaymosPaymentChannel`, `createPaymosWithdrawal`, `cancelPaymosWithdrawal`,
- *   `createPaymosRefund`
+ * - Base queries (6): `paymosServerTime`, `paymosInvoice`, `paymosInvoices`,
+ *   `paymosPaymentChannel`, `paymosPaymentChannels`, `paymosPaymentChannelDeposits`
+ * - Opt-in payout queries (`enablePayouts: true`, 3): `paymosBalances`, `paymosWithdrawal`,
+ *   `paymosWithdrawals`
+ * - Opt-in refund queries (`enableRefunds: true`, 2): `paymosRefund`, `paymosRefunds`
+ * - Base mutations (4): `createPaymosInvoice`, `confirmPaymosInvoicePayment`,
+ *   `cancelPaymosInvoice`, `createPaymosPaymentChannel`
+ * - Opt-in payout mutations (`enablePayouts: true`, 2): `createPaymosWithdrawal`,
+ *   `cancelPaymosWithdrawal`
+ * - Opt-in refund mutation (`enableRefunds: true`, 1): `createPaymosRefund`
+ *
+ * Security invariants:
+ * - Requires an explicit `options.authorize(action, context)` callback (fails closed with
+ *   `TypeError` if omitted).
+ * - Refund and payout/balance fields are **disabled by default** (`enableRefunds: false`,
+ *   `enablePayouts: false`).
  */
 export function registerPaymosSchema(
   builder: PothosSchemaBuilderLike,
-  options?: RegisterPaymosSchemaOptions,
+  options: RegisterPaymosSchemaOptions,
 ): PaymosRegisteredSchema {
   assertValidPothosBuilder(builder);
+
+  if (!isRecordObject(options) || typeof options.authorize !== "function") {
+    throw new TypeError(
+      "registerPaymosSchema requires an explicit `authorize(action, context)` function.",
+    );
+  }
 
   if (builder.configStore?.hasConfig("PaymosInvoiceStatus")) {
     throw new RangeError(
@@ -1244,10 +1340,13 @@ export function registerPaymosSchema(
     );
   }
 
-  const secrets = options?.secrets;
-  const includeQueries = options?.includeQueries !== false;
-  const includeMutations = options?.includeMutations !== false;
-  const ensureRootTypes = options?.ensureRootTypes !== false;
+  const authorize = options.authorize;
+  const secrets = options.secrets;
+  const includeQueries = options.includeQueries !== false;
+  const includeMutations = options.includeMutations !== false;
+  const enableRefunds = options.enableRefunds === true;
+  const enablePayouts = options.enablePayouts === true;
+  const ensureRootTypes = options.ensureRootTypes !== false;
 
   // -------------------------------------------------------------------------
   // 1. Canonical Paymos Enums
@@ -2158,7 +2257,8 @@ export function registerPaymosSchema(
   });
 
   // -------------------------------------------------------------------------
-  // 4. Root Queries (11) & Mutations (7)
+  // 4. Root Queries (6 base + 3 opt-in payout + 2 opt-in refund)
+  //    & Mutations (4 base + 2 opt-in payout + 1 opt-in refund)
   // -------------------------------------------------------------------------
 
   const registeredQueries: string[] = [];
@@ -2169,74 +2269,106 @@ export function registerPaymosSchema(
       builder.queryType({});
     }
 
-    builder.queryFields((t) => ({
-      paymosServerTime: t.field({
-        type: PaymosServerTimeRef,
-        nullable: false,
-        description: "Fetch unsigned Paymos API server Unix timestamp from GET /v1/time.",
-        resolve: (_parent, _args, ctx) =>
-          runPaymosResolver(ctx, options, secrets, (client) => client.getTime()),
-      }),
+    builder.queryFields((t) => {
+      const fields: Record<string, unknown> = {
+        paymosServerTime: t.field({
+          type: PaymosServerTimeRef,
+          nullable: false,
+          description: "Fetch unsigned Paymos API server Unix timestamp from GET /v1/time.",
+          resolve: (_parent, _args, ctx) =>
+            runPaymosResolver(
+              { fieldName: "paymosServerTime", operation: "query", scope: "payment" },
+              ctx,
+              authorize,
+              options,
+              secrets,
+              (client) => client.getTime(),
+            ),
+        }),
+      };
 
-      paymosBalances: t.field({
-        type: [PaymosBalanceRef],
-        nullable: { list: false, items: false },
-        description:
-          "Fetch merchant custodial balances from GET /v1/balances (requires Payout rk_* key).",
-        resolve: (_parent, _args, ctx) =>
-          runPaymosResolver(ctx, options, secrets, (client) => client.getBalances()),
-      }),
+      if (enablePayouts) {
+        fields.paymosBalances = t.field({
+          type: [PaymosBalanceRef],
+          nullable: { list: false, items: false },
+          description:
+            "Fetch merchant custodial balances from GET /v1/balances (requires Payout rk_* key).",
+          resolve: (_parent, _args, ctx) =>
+            runPaymosResolver(
+              { fieldName: "paymosBalances", operation: "query", scope: "payout" },
+              ctx,
+              authorize,
+              options,
+              secrets,
+              (client) => client.getBalances(),
+            ),
+        });
+      }
 
-      paymosInvoice: t.field({
+      fields.paymosInvoice = t.field({
         type: PaymosInvoiceRef,
         nullable: false,
         description: "Fetch a single Paymos invoice by invoiceId (GET /v1/invoices/{id}).",
         args: {
           invoiceId: t.arg.string({ required: true }),
         },
-        resolve: (_parent, args, ctx) => {
-          const invoiceId = assertNonEmptyIdArg(args.invoiceId, secrets);
-          return runPaymosResolver(ctx, options, secrets, (client) =>
-            client.getInvoice(invoiceId),
-          );
-        },
-      }),
+        resolve: (_parent, args, ctx) =>
+          runPaymosResolver(
+            { fieldName: "paymosInvoice", operation: "query", scope: "payment" },
+            ctx,
+            authorize,
+            options,
+            secrets,
+            (client) => {
+              const invoiceId = assertNonEmptyIdArg(args.invoiceId, secrets);
+              return client.getInvoice(invoiceId);
+            },
+          ),
+      });
 
-      paymosInvoices: t.field({
+      fields.paymosInvoices = t.field({
         type: PaymosInvoiceListRef,
         nullable: false,
         description: "List Paymos invoices with closed query filters (GET /v1/invoices).",
         args: {
           filter: t.arg({ type: PaymosInvoicesFilterInputRef, required: false }),
         },
-        resolve: (_parent, args, ctx) => {
-          const rawFilter = isRecordObject(args.filter) ? args.filter : undefined;
-          const query: ListPaymosInvoicesQuery | undefined = rawFilter
-            ? {
-                ...(typeof rawFilter.projectId === "string"
-                  ? { project_id: rawFilter.projectId }
-                  : {}),
-                ...(Array.isArray(rawFilter.status)
-                  ? { status: rawFilter.status as readonly PaymosInvoiceStatus[] }
-                  : {}),
-                ...(typeof rawFilter.externalOrderId === "string"
-                  ? { external_order_id: rawFilter.externalOrderId }
-                  : {}),
-                ...(typeof rawFilter.createdFrom === "number"
-                  ? { created_from: rawFilter.createdFrom }
-                  : {}),
-                ...(typeof rawFilter.createdTo === "number"
-                  ? { created_to: rawFilter.createdTo }
-                  : {}),
-                ...(typeof rawFilter.cursor === "string" ? { cursor: rawFilter.cursor } : {}),
-                ...(typeof rawFilter.limit === "number" ? { limit: rawFilter.limit } : {}),
-              }
-            : undefined;
-          return runPaymosResolver(ctx, options, secrets, (client) => client.listInvoices(query));
-        },
-      }),
+        resolve: (_parent, args, ctx) =>
+          runPaymosResolver(
+            { fieldName: "paymosInvoices", operation: "query", scope: "payment" },
+            ctx,
+            authorize,
+            options,
+            secrets,
+            (client) => {
+              const rawFilter = isRecordObject(args.filter) ? args.filter : undefined;
+              const query: ListPaymosInvoicesQuery | undefined = rawFilter
+                ? {
+                    ...(typeof rawFilter.projectId === "string"
+                      ? { project_id: rawFilter.projectId }
+                      : {}),
+                    ...(Array.isArray(rawFilter.status)
+                      ? { status: rawFilter.status as readonly PaymosInvoiceStatus[] }
+                      : {}),
+                    ...(typeof rawFilter.externalOrderId === "string"
+                      ? { external_order_id: rawFilter.externalOrderId }
+                      : {}),
+                    ...(typeof rawFilter.createdFrom === "number"
+                      ? { created_from: rawFilter.createdFrom }
+                      : {}),
+                    ...(typeof rawFilter.createdTo === "number"
+                      ? { created_to: rawFilter.createdTo }
+                      : {}),
+                    ...(typeof rawFilter.cursor === "string" ? { cursor: rawFilter.cursor } : {}),
+                    ...(typeof rawFilter.limit === "number" ? { limit: rawFilter.limit } : {}),
+                  }
+                : undefined;
+              return client.listInvoices(query);
+            },
+          ),
+      });
 
-      paymosPaymentChannel: t.field({
+      fields.paymosPaymentChannel = t.field({
         type: PaymosPaymentChannelRef,
         nullable: false,
         description:
@@ -2244,45 +2376,57 @@ export function registerPaymosSchema(
         args: {
           channelId: t.arg.string({ required: true }),
         },
-        resolve: (_parent, args, ctx) => {
-          const channelId = assertNonEmptyIdArg(args.channelId, secrets);
-          return runPaymosResolver(ctx, options, secrets, (client) =>
-            client.getPaymentChannel(channelId),
-          );
-        },
-      }),
+        resolve: (_parent, args, ctx) =>
+          runPaymosResolver(
+            { fieldName: "paymosPaymentChannel", operation: "query", scope: "payment" },
+            ctx,
+            authorize,
+            options,
+            secrets,
+            (client) => {
+              const channelId = assertNonEmptyIdArg(args.channelId, secrets);
+              return client.getPaymentChannel(channelId);
+            },
+          ),
+      });
 
-      paymosPaymentChannels: t.field({
+      fields.paymosPaymentChannels = t.field({
         type: PaymosPaymentChannelListRef,
         nullable: false,
         description: "List Paymos Payment Channels (GET /v1/payment-channels).",
         args: {
           filter: t.arg({ type: PaymosPaymentChannelsFilterInputRef, required: false }),
         },
-        resolve: (_parent, args, ctx) => {
-          const rawFilter = isRecordObject(args.filter) ? args.filter : undefined;
-          const query: ListPaymosPaymentChannelsQuery | undefined = rawFilter
-            ? {
-                ...(typeof rawFilter.projectId === "string"
-                  ? { project_id: rawFilter.projectId }
-                  : {}),
-                ...(Array.isArray(rawFilter.status)
-                  ? { status: rawFilter.status as readonly PaymosPaymentChannelStatus[] }
-                  : {}),
-                ...(typeof rawFilter.externalId === "string"
-                  ? { external_id: rawFilter.externalId }
-                  : {}),
-                ...(typeof rawFilter.cursor === "string" ? { cursor: rawFilter.cursor } : {}),
-                ...(typeof rawFilter.limit === "number" ? { limit: rawFilter.limit } : {}),
-              }
-            : undefined;
-          return runPaymosResolver(ctx, options, secrets, (client) =>
-            client.listPaymentChannels(query),
-          );
-        },
-      }),
+        resolve: (_parent, args, ctx) =>
+          runPaymosResolver(
+            { fieldName: "paymosPaymentChannels", operation: "query", scope: "payment" },
+            ctx,
+            authorize,
+            options,
+            secrets,
+            (client) => {
+              const rawFilter = isRecordObject(args.filter) ? args.filter : undefined;
+              const query: ListPaymosPaymentChannelsQuery | undefined = rawFilter
+                ? {
+                    ...(typeof rawFilter.projectId === "string"
+                      ? { project_id: rawFilter.projectId }
+                      : {}),
+                    ...(Array.isArray(rawFilter.status)
+                      ? { status: rawFilter.status as readonly PaymosPaymentChannelStatus[] }
+                      : {}),
+                    ...(typeof rawFilter.externalId === "string"
+                      ? { external_id: rawFilter.externalId }
+                      : {}),
+                    ...(typeof rawFilter.cursor === "string" ? { cursor: rawFilter.cursor } : {}),
+                    ...(typeof rawFilter.limit === "number" ? { limit: rawFilter.limit } : {}),
+                  }
+                : undefined;
+              return client.listPaymentChannels(query);
+            },
+          ),
+      });
 
-      paymosPaymentChannelDeposits: t.field({
+      fields.paymosPaymentChannelDeposits = t.field({
         type: PaymosChannelDepositListRef,
         nullable: false,
         description:
@@ -2290,137 +2434,181 @@ export function registerPaymosSchema(
         args: {
           filter: t.arg({ type: PaymosChannelDepositsFilterInputRef, required: false }),
         },
-        resolve: (_parent, args, ctx) => {
-          const rawFilter = isRecordObject(args.filter) ? args.filter : undefined;
-          const query: ListPaymosPaymentChannelDepositsQuery = rawFilter
-            ? {
-                ...(typeof rawFilter.projectId === "string"
-                  ? { project_id: rawFilter.projectId }
-                  : {}),
-                ...(typeof rawFilter.paymentChannelId === "string"
-                  ? { payment_channel_id: rawFilter.paymentChannelId }
-                  : {}),
-                ...(typeof rawFilter.confirmedFrom === "number"
-                  ? { confirmed_from: rawFilter.confirmedFrom }
-                  : {}),
-                ...(typeof rawFilter.cursor === "string" ? { cursor: rawFilter.cursor } : {}),
-                ...(typeof rawFilter.limit === "number" ? { limit: rawFilter.limit } : {}),
-              }
-            : {};
-          return runPaymosResolver(ctx, options, secrets, (client) =>
-            client.listPaymentChannelDeposits(query),
-          );
-        },
-      }),
+        resolve: (_parent, args, ctx) =>
+          runPaymosResolver(
+            { fieldName: "paymosPaymentChannelDeposits", operation: "query", scope: "payment" },
+            ctx,
+            authorize,
+            options,
+            secrets,
+            (client) => {
+              const rawFilter = isRecordObject(args.filter) ? args.filter : undefined;
+              const query: ListPaymosPaymentChannelDepositsQuery = rawFilter
+                ? {
+                    ...(typeof rawFilter.projectId === "string"
+                      ? { project_id: rawFilter.projectId }
+                      : {}),
+                    ...(typeof rawFilter.paymentChannelId === "string"
+                      ? { payment_channel_id: rawFilter.paymentChannelId }
+                      : {}),
+                    ...(typeof rawFilter.confirmedFrom === "number"
+                      ? { confirmed_from: rawFilter.confirmedFrom }
+                      : {}),
+                    ...(typeof rawFilter.cursor === "string" ? { cursor: rawFilter.cursor } : {}),
+                    ...(typeof rawFilter.limit === "number" ? { limit: rawFilter.limit } : {}),
+                  }
+                : {};
+              return client.listPaymentChannelDeposits(query);
+            },
+          ),
+      });
 
-      paymosWithdrawal: t.field({
-        type: PaymosWithdrawalRef,
-        nullable: false,
-        description:
-          "Fetch a single Paymos withdrawal by withdrawalId (GET /v1/withdrawals/{id}; requires Payout rk_* key).",
-        args: {
-          withdrawalId: t.arg.string({ required: true }),
-        },
-        resolve: (_parent, args, ctx) => {
-          const withdrawalId = assertNonEmptyIdArg(args.withdrawalId, secrets);
-          return runPaymosResolver(ctx, options, secrets, (client) =>
-            client.getWithdrawal(withdrawalId),
-          );
-        },
-      }),
+      if (enablePayouts) {
+        fields.paymosWithdrawal = t.field({
+          type: PaymosWithdrawalRef,
+          nullable: false,
+          description:
+            "Fetch a single Paymos withdrawal by withdrawalId (GET /v1/withdrawals/{id}; requires Payout rk_* key).",
+          args: {
+            withdrawalId: t.arg.string({ required: true }),
+          },
+          resolve: (_parent, args, ctx) =>
+            runPaymosResolver(
+              { fieldName: "paymosWithdrawal", operation: "query", scope: "payout" },
+              ctx,
+              authorize,
+              options,
+              secrets,
+              (client) => {
+                const withdrawalId = assertNonEmptyIdArg(args.withdrawalId, secrets);
+                return client.getWithdrawal(withdrawalId);
+              },
+            ),
+        });
 
-      paymosWithdrawals: t.field({
-        type: PaymosWithdrawalListRef,
-        nullable: false,
-        description:
-          "List Paymos withdrawals (GET /v1/withdrawals; requires Payout rk_* key).",
-        args: {
-          filter: t.arg({ type: PaymosWithdrawalsFilterInputRef, required: false }),
-        },
-        resolve: (_parent, args, ctx) => {
-          const rawFilter = isRecordObject(args.filter) ? args.filter : undefined;
-          const query: ListPaymosWithdrawalsQuery | undefined = rawFilter
-            ? {
-                ...(Array.isArray(rawFilter.status)
-                  ? { status: rawFilter.status as readonly PaymosWithdrawalStatus[] }
-                  : {}),
-                ...(typeof rawFilter.externalOrderId === "string"
-                  ? { external_order_id: rawFilter.externalOrderId }
-                  : {}),
-                ...(typeof rawFilter.createdFrom === "number"
-                  ? { created_from: rawFilter.createdFrom }
-                  : {}),
-                ...(typeof rawFilter.createdTo === "number"
-                  ? { created_to: rawFilter.createdTo }
-                  : {}),
-                ...(typeof rawFilter.cursor === "string" ? { cursor: rawFilter.cursor } : {}),
-                ...(typeof rawFilter.limit === "number" ? { limit: rawFilter.limit } : {}),
-              }
-            : undefined;
-          return runPaymosResolver(ctx, options, secrets, (client) =>
-            client.listWithdrawals(query),
-          );
-        },
-      }),
+        fields.paymosWithdrawals = t.field({
+          type: PaymosWithdrawalListRef,
+          nullable: false,
+          description:
+            "List Paymos withdrawals (GET /v1/withdrawals; requires Payout rk_* key).",
+          args: {
+            filter: t.arg({ type: PaymosWithdrawalsFilterInputRef, required: false }),
+          },
+          resolve: (_parent, args, ctx) =>
+            runPaymosResolver(
+              { fieldName: "paymosWithdrawals", operation: "query", scope: "payout" },
+              ctx,
+              authorize,
+              options,
+              secrets,
+              (client) => {
+                const rawFilter = isRecordObject(args.filter) ? args.filter : undefined;
+                const query: ListPaymosWithdrawalsQuery | undefined = rawFilter
+                  ? {
+                      ...(Array.isArray(rawFilter.status)
+                        ? { status: rawFilter.status as readonly PaymosWithdrawalStatus[] }
+                        : {}),
+                      ...(typeof rawFilter.externalOrderId === "string"
+                        ? { external_order_id: rawFilter.externalOrderId }
+                        : {}),
+                      ...(typeof rawFilter.createdFrom === "number"
+                        ? { created_from: rawFilter.createdFrom }
+                        : {}),
+                      ...(typeof rawFilter.createdTo === "number"
+                        ? { created_to: rawFilter.createdTo }
+                        : {}),
+                      ...(typeof rawFilter.cursor === "string" ? { cursor: rawFilter.cursor } : {}),
+                      ...(typeof rawFilter.limit === "number" ? { limit: rawFilter.limit } : {}),
+                    }
+                  : undefined;
+                return client.listWithdrawals(query);
+              },
+            ),
+        });
+      }
 
-      paymosRefund: t.field({
-        type: PaymosRefundRef,
-        nullable: false,
-        description: "Fetch a single Paymos refund by refundId (GET /v1/refunds/{id}).",
-        args: {
-          refundId: t.arg.string({ required: true }),
-        },
-        resolve: (_parent, args, ctx) => {
-          const refundId = assertNonEmptyIdArg(args.refundId, secrets);
-          return runPaymosResolver(ctx, options, secrets, (client) => client.getRefund(refundId));
-        },
-      }),
+      if (enableRefunds) {
+        fields.paymosRefund = t.field({
+          type: PaymosRefundRef,
+          nullable: false,
+          description: "Fetch a single Paymos refund by refundId (GET /v1/refunds/{id}).",
+          args: {
+            refundId: t.arg.string({ required: true }),
+          },
+          resolve: (_parent, args, ctx) =>
+            runPaymosResolver(
+              { fieldName: "paymosRefund", operation: "query", scope: "refund" },
+              ctx,
+              authorize,
+              options,
+              secrets,
+              (client) => {
+                const refundId = assertNonEmptyIdArg(args.refundId, secrets);
+                return client.getRefund(refundId);
+              },
+            ),
+        });
 
-      paymosRefunds: t.field({
-        type: PaymosRefundListRef,
-        nullable: false,
-        description: "List Paymos refunds with RFC 3339 date filters (GET /v1/refunds).",
-        args: {
-          filter: t.arg({ type: PaymosRefundsFilterInputRef, required: false }),
-        },
-        resolve: (_parent, args, ctx) => {
-          const rawFilter = isRecordObject(args.filter) ? args.filter : undefined;
-          const query: ListPaymosRefundsQuery | undefined = rawFilter
-            ? {
-                ...(typeof rawFilter.invoiceId === "string"
-                  ? { invoice_id: rawFilter.invoiceId }
-                  : {}),
-                ...(Array.isArray(rawFilter.status)
-                  ? { status: rawFilter.status as readonly PaymosWithdrawalStatus[] }
-                  : {}),
-                ...(typeof rawFilter.createdFrom === "string"
-                  ? { created_from: rawFilter.createdFrom }
-                  : {}),
-                ...(typeof rawFilter.createdTo === "string"
-                  ? { created_to: rawFilter.createdTo }
-                  : {}),
-                ...(typeof rawFilter.cursor === "string" ? { cursor: rawFilter.cursor } : {}),
-                ...(typeof rawFilter.limit === "number" ? { limit: rawFilter.limit } : {}),
-              }
-            : undefined;
-          return runPaymosResolver(ctx, options, secrets, (client) => client.listRefunds(query));
-        },
-      }),
-    }));
+        fields.paymosRefunds = t.field({
+          type: PaymosRefundListRef,
+          nullable: false,
+          description: "List Paymos refunds with RFC 3339 date filters (GET /v1/refunds).",
+          args: {
+            filter: t.arg({ type: PaymosRefundsFilterInputRef, required: false }),
+          },
+          resolve: (_parent, args, ctx) =>
+            runPaymosResolver(
+              { fieldName: "paymosRefunds", operation: "query", scope: "refund" },
+              ctx,
+              authorize,
+              options,
+              secrets,
+              (client) => {
+                const rawFilter = isRecordObject(args.filter) ? args.filter : undefined;
+                const query: ListPaymosRefundsQuery | undefined = rawFilter
+                  ? {
+                      ...(typeof rawFilter.invoiceId === "string"
+                        ? { invoice_id: rawFilter.invoiceId }
+                        : {}),
+                      ...(Array.isArray(rawFilter.status)
+                        ? { status: rawFilter.status as readonly PaymosWithdrawalStatus[] }
+                        : {}),
+                      ...(typeof rawFilter.createdFrom === "string"
+                        ? { created_from: rawFilter.createdFrom }
+                        : {}),
+                      ...(typeof rawFilter.createdTo === "string"
+                        ? { created_to: rawFilter.createdTo }
+                        : {}),
+                      ...(typeof rawFilter.cursor === "string" ? { cursor: rawFilter.cursor } : {}),
+                      ...(typeof rawFilter.limit === "number" ? { limit: rawFilter.limit } : {}),
+                    }
+                  : undefined;
+                return client.listRefunds(query);
+              },
+            ),
+        });
+      }
 
+      return fields;
+    });
+
+    registeredQueries.push("paymosServerTime");
+    if (enablePayouts) {
+      registeredQueries.push("paymosBalances");
+    }
     registeredQueries.push(
-      "paymosServerTime",
-      "paymosBalances",
       "paymosInvoice",
       "paymosInvoices",
       "paymosPaymentChannel",
       "paymosPaymentChannels",
       "paymosPaymentChannelDeposits",
-      "paymosWithdrawal",
-      "paymosWithdrawals",
-      "paymosRefund",
-      "paymosRefunds",
     );
+    if (enablePayouts) {
+      registeredQueries.push("paymosWithdrawal", "paymosWithdrawals");
+    }
+    if (enableRefunds) {
+      registeredQueries.push("paymosRefund", "paymosRefunds");
+    }
   }
 
   if (includeMutations) {
@@ -2428,177 +2616,236 @@ export function registerPaymosSchema(
       builder.mutationType({});
     }
 
-    builder.mutationFields((t) => ({
-      createPaymosInvoice: t.field({
-        type: PaymosInvoiceRef,
-        nullable: false,
-        description: "Create a Paymos invoice via POST /v1/invoices (Payment pk_* key required).",
-        args: {
-          input: t.arg({ type: CreatePaymosInvoiceInputRef, required: true }),
-        },
-        resolve: (_parent, args, ctx) => {
-          const raw = isRecordObject(args.input) ? args.input : {};
-          const rawProducts = Array.isArray(raw.products)
-            ? raw.products.map((item) => {
-                const rec = isRecordObject(item) ? item : {};
-                return {
-                  title: rec.title as string,
-                  ...(typeof rec.description === "string" ? { description: rec.description } : {}),
-                  quantity: rec.quantity as number,
-                  unit_amount: rec.unitAmount as string,
+    builder.mutationFields((t) => {
+      const fields: Record<string, unknown> = {
+        createPaymosInvoice: t.field({
+          type: PaymosInvoiceRef,
+          nullable: false,
+          description: "Create a Paymos invoice via POST /v1/invoices (Payment pk_* key required).",
+          args: {
+            input: t.arg({ type: CreatePaymosInvoiceInputRef, required: true }),
+          },
+          resolve: (_parent, args, ctx) =>
+            runPaymosResolver(
+              { fieldName: "createPaymosInvoice", operation: "mutation", scope: "payment" },
+              ctx,
+              authorize,
+              options,
+              secrets,
+              (client) => {
+                const raw = isRecordObject(args.input) ? args.input : {};
+                const rawProducts = Array.isArray(raw.products)
+                  ? raw.products.map((item) => {
+                      const rec = isRecordObject(item) ? item : {};
+                      return {
+                        title: rec.title as string,
+                        ...(typeof rec.description === "string"
+                          ? { description: rec.description }
+                          : {}),
+                        quantity: rec.quantity as number,
+                        unit_amount: rec.unitAmount as string,
+                      };
+                    })
+                  : undefined;
+
+                const payload: CreatePaymosInvoiceInput = {
+                  ...(typeof raw.projectId === "string" ? { project_id: raw.projectId } : {}),
+                  amount: raw.amount as string,
+                  currency: raw.currency as PaymosCurrency,
+                  external_order_id: raw.externalOrderId as string,
+                  ...(typeof raw.network === "string"
+                    ? { network: raw.network as PaymosDepositNetwork }
+                    : {}),
+                  ...(typeof raw.customerFeePercent === "number"
+                    ? { customer_fee_percent: raw.customerFeePercent }
+                    : {}),
+                  ...(typeof raw.clientId === "string" ? { client_id: raw.clientId } : {}),
+                  ...(rawProducts !== undefined ? { products: rawProducts } : {}),
                 };
-              })
-            : undefined;
 
-          const payload: CreatePaymosInvoiceInput = {
-            ...(typeof raw.projectId === "string" ? { project_id: raw.projectId } : {}),
-            amount: raw.amount as string,
-            currency: raw.currency as PaymosCurrency,
-            external_order_id: raw.externalOrderId as string,
-            ...(typeof raw.network === "string"
-              ? { network: raw.network as PaymosDepositNetwork }
-              : {}),
-            ...(typeof raw.customerFeePercent === "number"
-              ? { customer_fee_percent: raw.customerFeePercent }
-              : {}),
-            ...(typeof raw.clientId === "string" ? { client_id: raw.clientId } : {}),
-            ...(rawProducts !== undefined ? { products: rawProducts } : {}),
-          };
+                return client.createInvoice(payload);
+              },
+            ),
+        }),
 
-          return runPaymosResolver(ctx, options, secrets, (client) =>
-            client.createInvoice(payload),
-          );
-        },
-      }),
+        confirmPaymosInvoicePayment: t.field({
+          type: PaymosInvoiceRef,
+          nullable: false,
+          description:
+            "Select crypto settlement asset and deposit network for a Paymos invoice (POST /v1/invoices/{id}/confirm-payment).",
+          args: {
+            input: t.arg({ type: ConfirmPaymosInvoicePaymentInputRef, required: true }),
+          },
+          resolve: (_parent, args, ctx) =>
+            runPaymosResolver(
+              {
+                fieldName: "confirmPaymosInvoicePayment",
+                operation: "mutation",
+                scope: "payment",
+              },
+              ctx,
+              authorize,
+              options,
+              secrets,
+              (client) => {
+                const raw = isRecordObject(args.input) ? args.input : {};
+                const invoiceId = assertNonEmptyIdArg(raw.invoiceId, secrets);
+                return client.confirmInvoicePayment(invoiceId, {
+                  currency: raw.currency as PaymosCryptoAsset,
+                  network: raw.network as PaymosDepositNetwork,
+                });
+              },
+            ),
+        }),
 
-      confirmPaymosInvoicePayment: t.field({
-        type: PaymosInvoiceRef,
-        nullable: false,
-        description:
-          "Select crypto settlement asset and deposit network for a Paymos invoice (POST /v1/invoices/{id}/confirm-payment).",
-        args: {
-          input: t.arg({ type: ConfirmPaymosInvoicePaymentInputRef, required: true }),
-        },
-        resolve: (_parent, args, ctx) => {
-          const raw = isRecordObject(args.input) ? args.input : {};
-          const invoiceId = assertNonEmptyIdArg(raw.invoiceId, secrets);
-          return runPaymosResolver(ctx, options, secrets, (client) =>
-            client.confirmInvoicePayment(invoiceId, {
-              currency: raw.currency as PaymosCryptoAsset,
-              network: raw.network as PaymosDepositNetwork,
-            }),
-          );
-        },
-      }),
+        cancelPaymosInvoice: t.field({
+          type: PaymosInvoiceRef,
+          nullable: false,
+          description:
+            "Cancel a Paymos invoice strictly while in awaiting_client (POST /v1/invoices/{id}/cancel).",
+          args: {
+            input: t.arg({ type: CancelPaymosInvoiceInputRef, required: true }),
+          },
+          resolve: (_parent, args, ctx) =>
+            runPaymosResolver(
+              { fieldName: "cancelPaymosInvoice", operation: "mutation", scope: "payment" },
+              ctx,
+              authorize,
+              options,
+              secrets,
+              (client) => {
+                const raw = isRecordObject(args.input) ? args.input : {};
+                const invoiceId = assertNonEmptyIdArg(raw.invoiceId, secrets);
+                return client.cancelInvoice(invoiceId, raw.reason as string);
+              },
+            ),
+        }),
 
-      cancelPaymosInvoice: t.field({
-        type: PaymosInvoiceRef,
-        nullable: false,
-        description:
-          "Cancel a Paymos invoice strictly while in awaiting_client (POST /v1/invoices/{id}/cancel).",
-        args: {
-          input: t.arg({ type: CancelPaymosInvoiceInputRef, required: true }),
-        },
-        resolve: (_parent, args, ctx) => {
-          const raw = isRecordObject(args.input) ? args.input : {};
-          const invoiceId = assertNonEmptyIdArg(raw.invoiceId, secrets);
-          return runPaymosResolver(ctx, options, secrets, (client) =>
-            client.cancelInvoice(invoiceId, raw.reason as string),
-          );
-        },
-      }),
+        createPaymosPaymentChannel: t.field({
+          type: PaymosPaymentChannelRef,
+          nullable: false,
+          description:
+            "Create a persistent Paymos Payment Channel via POST /v1/payment-channels (Payment pk_* key required).",
+          args: {
+            input: t.arg({ type: CreatePaymosPaymentChannelInputRef, required: true }),
+          },
+          resolve: (_parent, args, ctx) =>
+            runPaymosResolver(
+              { fieldName: "createPaymosPaymentChannel", operation: "mutation", scope: "payment" },
+              ctx,
+              authorize,
+              options,
+              secrets,
+              (client) => {
+                const raw = isRecordObject(args.input) ? args.input : {};
+                const payload: CreatePaymosPaymentChannelInput = {
+                  ...(typeof raw.projectId === "string" ? { project_id: raw.projectId } : {}),
+                  external_id: raw.externalId as string,
+                };
+                return client.createPaymentChannel(payload);
+              },
+            ),
+        }),
+      };
 
-      createPaymosPaymentChannel: t.field({
-        type: PaymosPaymentChannelRef,
-        nullable: false,
-        description:
-          "Create a persistent Paymos Payment Channel via POST /v1/payment-channels (Payment pk_* key required).",
-        args: {
-          input: t.arg({ type: CreatePaymosPaymentChannelInputRef, required: true }),
-        },
-        resolve: (_parent, args, ctx) => {
-          const raw = isRecordObject(args.input) ? args.input : {};
-          const payload: CreatePaymosPaymentChannelInput = {
-            ...(typeof raw.projectId === "string" ? { project_id: raw.projectId } : {}),
-            external_id: raw.externalId as string,
-          };
-          return runPaymosResolver(ctx, options, secrets, (client) =>
-            client.createPaymentChannel(payload),
-          );
-        },
-      }),
+      if (enablePayouts) {
+        fields.createPaymosWithdrawal = t.field({
+          type: PaymosWithdrawalRef,
+          nullable: false,
+          description:
+            "Create a Paymos withdrawal via POST /v1/withdrawals (Payout rk_* key required).",
+          args: {
+            input: t.arg({ type: CreatePaymosWithdrawalInputRef, required: true }),
+          },
+          resolve: (_parent, args, ctx) =>
+            runPaymosResolver(
+              { fieldName: "createPaymosWithdrawal", operation: "mutation", scope: "payout" },
+              ctx,
+              authorize,
+              options,
+              secrets,
+              (client) => {
+                const raw = isRecordObject(args.input) ? args.input : {};
+                const payload: CreatePaymosWithdrawalInput = {
+                  destination_address: raw.destinationAddress as string,
+                  network: raw.network as PaymosWithdrawalNetwork,
+                  currency: raw.currency as PaymosCryptoAsset,
+                  amount: raw.amount as string,
+                  external_order_id: raw.externalOrderId as string,
+                };
+                return client.createWithdrawal(payload);
+              },
+            ),
+        });
 
-      createPaymosWithdrawal: t.field({
-        type: PaymosWithdrawalRef,
-        nullable: false,
-        description:
-          "Create a Paymos withdrawal via POST /v1/withdrawals (Payout rk_* key required).",
-        args: {
-          input: t.arg({ type: CreatePaymosWithdrawalInputRef, required: true }),
-        },
-        resolve: (_parent, args, ctx) => {
-          const raw = isRecordObject(args.input) ? args.input : {};
-          const payload: CreatePaymosWithdrawalInput = {
-            destination_address: raw.destinationAddress as string,
-            network: raw.network as PaymosWithdrawalNetwork,
-            currency: raw.currency as PaymosCryptoAsset,
-            amount: raw.amount as string,
-            external_order_id: raw.externalOrderId as string,
-          };
-          return runPaymosResolver(ctx, options, secrets, (client) =>
-            client.createWithdrawal(payload),
-          );
-        },
-      }),
+        fields.cancelPaymosWithdrawal = t.field({
+          type: PaymosWithdrawalRef,
+          nullable: false,
+          description:
+            "Cancel an unbroadcast Paymos withdrawal via POST /v1/withdrawals/{id}/cancel (Payout rk_* key required).",
+          args: {
+            input: t.arg({ type: CancelPaymosWithdrawalInputRef, required: true }),
+          },
+          resolve: (_parent, args, ctx) =>
+            runPaymosResolver(
+              { fieldName: "cancelPaymosWithdrawal", operation: "mutation", scope: "payout" },
+              ctx,
+              authorize,
+              options,
+              secrets,
+              (client) => {
+                const raw = isRecordObject(args.input) ? args.input : {};
+                const withdrawalId = assertNonEmptyIdArg(raw.withdrawalId, secrets);
+                return client.cancelWithdrawal(withdrawalId, raw.reason as string);
+              },
+            ),
+        });
+      }
 
-      cancelPaymosWithdrawal: t.field({
-        type: PaymosWithdrawalRef,
-        nullable: false,
-        description:
-          "Cancel an unbroadcast Paymos withdrawal via POST /v1/withdrawals/{id}/cancel (Payout rk_* key required).",
-        args: {
-          input: t.arg({ type: CancelPaymosWithdrawalInputRef, required: true }),
-        },
-        resolve: (_parent, args, ctx) => {
-          const raw = isRecordObject(args.input) ? args.input : {};
-          const withdrawalId = assertNonEmptyIdArg(raw.withdrawalId, secrets);
-          return runPaymosResolver(ctx, options, secrets, (client) =>
-            client.cancelWithdrawal(withdrawalId, raw.reason as string),
-          );
-        },
-      }),
+      if (enableRefunds) {
+        fields.createPaymosRefund = t.field({
+          type: PaymosRefundRef,
+          nullable: false,
+          description:
+            "Create a server-calculated Paymos invoice refund via POST /v1/refunds (Payment pk_* key required).",
+          args: {
+            input: t.arg({ type: CreatePaymosRefundInputRef, required: true }),
+          },
+          resolve: (_parent, args, ctx) =>
+            runPaymosResolver(
+              { fieldName: "createPaymosRefund", operation: "mutation", scope: "refund" },
+              ctx,
+              authorize,
+              options,
+              secrets,
+              (client) => {
+                const raw = isRecordObject(args.input) ? args.input : {};
+                const payload: CreatePaymosRefundInput = {
+                  invoice_id: raw.invoiceId as string,
+                  mode: raw.mode as PaymosRefundMode,
+                  external_order_id: raw.externalOrderId as string,
+                };
+                return client.createRefund(payload);
+              },
+            ),
+        });
+      }
 
-      createPaymosRefund: t.field({
-        type: PaymosRefundRef,
-        nullable: false,
-        description:
-          "Create a server-calculated Paymos invoice refund via POST /v1/refunds (Payment pk_* key required).",
-        args: {
-          input: t.arg({ type: CreatePaymosRefundInputRef, required: true }),
-        },
-        resolve: (_parent, args, ctx) => {
-          const raw = isRecordObject(args.input) ? args.input : {};
-          const payload: CreatePaymosRefundInput = {
-            invoice_id: raw.invoiceId as string,
-            mode: raw.mode as PaymosRefundMode,
-            external_order_id: raw.externalOrderId as string,
-          };
-          return runPaymosResolver(ctx, options, secrets, (client) =>
-            client.createRefund(payload),
-          );
-        },
-      }),
-    }));
+      return fields;
+    });
 
     registeredMutations.push(
       "createPaymosInvoice",
       "confirmPaymosInvoicePayment",
       "cancelPaymosInvoice",
       "createPaymosPaymentChannel",
-      "createPaymosWithdrawal",
-      "cancelPaymosWithdrawal",
-      "createPaymosRefund",
     );
+    if (enablePayouts) {
+      registeredMutations.push("createPaymosWithdrawal", "cancelPaymosWithdrawal");
+    }
+    if (enableRefunds) {
+      registeredMutations.push("createPaymosRefund");
+    }
   }
 
   return Object.freeze({
@@ -2725,7 +2972,15 @@ export class PaymosPothosPlugin {
       this.#pluginOptions.autoRegisterSchema === true &&
       !this.builder.configStore?.hasConfig("PaymosInvoiceStatus")
     ) {
-      registerPaymosSchema(this.builder, this.#pluginOptions);
+      if (typeof this.#pluginOptions.authorize !== "function") {
+        throw new TypeError(
+          "registerPaymosSchema requires an explicit `authorize(action, context)` function.",
+        );
+      }
+      registerPaymosSchema(this.builder, {
+        ...this.#pluginOptions,
+        authorize: this.#pluginOptions.authorize,
+      });
     }
   }
 
